@@ -15,7 +15,8 @@
       "url": "https://x.com/DannyLimanseta/status/2138811636408529049",
       "slug": "grok5-scene-forge",
       "date": "2027-01-01",
-      "status": "proposed"
+      "status": "approved",
+      "app": "apps/grok5-scene-forge"
     }
   ]
 }
