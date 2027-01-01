@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { extractHtmlFromModelOutput } from "@/lib/sandbox";
-import { applyShowcaseRefinement, matchShowcaseScene } from "@/lib/showcase";
+import {
+  applyShowcaseRefinement,
+  matchShowcaseScene,
+  repairShowcaseHtml,
+} from "@/lib/showcase";
 import {
   COMPARE_MODELS,
   PRIMARY_MODEL,
@@ -12,8 +16,9 @@ import {
 const generateRequestSchema = z.object({
   prompt: z.string().trim().min(1, "Enter a prompt to generate or refine a scene.").max(2000),
   model: z.string().trim().min(1).default(PRIMARY_MODEL),
-  mode: z.enum(["generate", "refine"]).default("generate"),
-  currentHtml: z.string().max(250_000).optional(),
+  mode: z.enum(["generate", "refine", "fix"]).default("generate"),
+  currentHtml: z.string().max(300_000).optional(),
+  errorMessage: z.string().max(1000).optional(),
   sceneId: z.string().optional(),
   variant: z.enum(["primary", "baseline"]).default("primary"),
 });
@@ -49,16 +54,19 @@ export async function POST(request: Request) {
     );
   }
 
-  const { prompt, model, mode, currentHtml, sceneId, variant } = parsed.data;
+  const { prompt, model, mode, currentHtml, errorMessage, sceneId, variant } = parsed.data;
   const apiKey = process.env.XAI_API_KEY?.trim();
 
-  // Live xAI API path when XAI_API_KEY is configured on the server
   if (apiKey) {
     try {
-      const userContent =
-        mode === "refine" && currentHtml
-          ? `Refine the following Three.js HTML scene according to this instruction: "${prompt}".\n\nReturn the complete updated HTML5 document.\n\nCurrent HTML:\n${currentHtml}`
-          : `Build a live interactive Three.js / WebGL scene for this prompt: "${prompt}".`;
+      let userContent: string;
+      if (mode === "fix" && currentHtml) {
+        userContent = `Fix the runtime/WebGL error in this Three.js HTML scene.\nError: "${errorMessage ?? prompt}"\n\nReturn the complete repaired HTML5 document with no syntax or WebGL errors.\n\nBroken HTML:\n${currentHtml}`;
+      } else if (mode === "refine" && currentHtml) {
+        userContent = `Refine the following Three.js HTML scene according to this instruction: "${prompt}".\n\nReturn the complete updated HTML5 document.\n\nCurrent HTML:\n${currentHtml}`;
+      } else {
+        userContent = `Build a live interactive Three.js / WebGL scene for this prompt: "${prompt}".`;
+      }
 
       const completion = await generateWithXaiFallback({
         apiKey,
@@ -96,12 +104,15 @@ export async function POST(request: Request) {
   const baseHtml =
     variant === "baseline" ? matched.baselineHtml : matched.primaryHtml;
 
-  const html =
-    mode === "refine" && currentHtml
-      ? applyShowcaseRefinement(currentHtml, prompt)
-      : baseHtml;
+  let html: string;
+  if (mode === "fix") {
+    html = repairShowcaseHtml(currentHtml ?? "", matched.id, variant);
+  } else if (mode === "refine" && currentHtml) {
+    html = applyShowcaseRefinement(currentHtml, prompt);
+  } else {
+    html = baseHtml;
+  }
 
-  // Deterministic, realistic latency readout (no artificial sleep)
   const latencyMs = Math.max(12, Date.now() - started);
 
   return NextResponse.json({

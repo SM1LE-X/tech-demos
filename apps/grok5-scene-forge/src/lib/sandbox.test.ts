@@ -6,9 +6,14 @@ import {
   prepareIframeSrcDoc,
   THREE_RUNTIME_MARKER,
 } from "./sandbox";
-import { applyShowcaseRefinement, matchShowcaseScene, SHOWCASE_SCENES } from "./showcase";
+import {
+  applyShowcaseRefinement,
+  matchShowcaseScene,
+  repairShowcaseHtml,
+  SHOWCASE_SCENES,
+} from "./showcase";
 
-describe("sandbox HTML preparation", () => {
+describe("sandbox HTML preparation & bidirectional bridge", () => {
   test("extractHtmlFromModelOutput strips markdown fences and prose", () => {
     const raw = `Here is your scene:\n\`\`\`html\n<!DOCTYPE html><html><head></head><body>ok</body></html>\n\`\`\`\nEnjoy!`;
     expect(extractHtmlFromModelOutput(raw)).toBe(
@@ -16,7 +21,7 @@ describe("sandbox HTML preparation", () => {
     );
   });
 
-  test("prepareIframeSrcDoc replaces THREE_RUNTIME_MARKER with local vendor bundle and injects bridge", () => {
+  test("prepareIframeSrcDoc injects local Three.js runtime and playback/capture bridge", () => {
     const input = `<!DOCTYPE html><html><head>${THREE_RUNTIME_MARKER}</head><body></body></html>`;
     const out = prepareIframeSrcDoc(input, {
       paneId: "single-primary",
@@ -24,7 +29,9 @@ describe("sandbox HTML preparation", () => {
     });
     expect(out).toContain('src="http://127.0.0.1:3000/vendor/three.bundle.js"');
     expect(out).toContain('data-grok-bridge="true"');
-    expect(out).toContain('"single-primary"');
+    expect(out).toContain("grok5-scene-forge-cmd");
+    expect(out).toContain("capturePng");
+    expect(out).toContain("setTimeScale");
   });
 
   test("buildStandaloneExportHtml inlines Three.js bundle when provided", () => {
@@ -34,7 +41,7 @@ describe("sandbox HTML preparation", () => {
     expect(out).not.toContain(THREE_RUNTIME_MARKER);
   });
 
-  test("isSceneTelemetryMessage validates structured messages", () => {
+  test("isSceneTelemetryMessage validates fps, error, and capture messages", () => {
     expect(
       isSceneTelemetryMessage({
         source: "grok5-scene-forge",
@@ -44,15 +51,25 @@ describe("sandbox HTML preparation", () => {
         frameMs: 16.6,
       })
     ).toBe(true);
+    expect(
+      isSceneTelemetryMessage({
+        source: "grok5-scene-forge",
+        paneId: "single-primary",
+        type: "capture",
+        dataUrl: "data:image/png;base64,abc",
+      })
+    ).toBe(true);
     expect(isSceneTelemetryMessage({ source: "other", paneId: "x", type: "fps" })).toBe(false);
   });
 });
 
-describe("showcase scenes & local refinement", () => {
-  test("ships 4 complete showcase scenes with primary and baseline HTML", () => {
+describe("showcase scenes, refinements & error auto-repair", () => {
+  test("ships 4 complete showcase scenes with ACES tone mapping and resetCamera contract", () => {
     expect(SHOWCASE_SCENES).toHaveLength(4);
     for (const s of SHOWCASE_SCENES) {
       expect(s.primaryHtml).toContain(THREE_RUNTIME_MARKER);
+      expect(s.primaryHtml).toContain("ACESFilmicToneMapping");
+      expect(s.primaryHtml).toContain("resetCamera");
       expect(s.baselineHtml).toContain(THREE_RUNTIME_MARKER);
     }
   });
@@ -62,13 +79,21 @@ describe("showcase scenes & local refinement", () => {
     expect(scene.id).toBe("noir-rooftop-shootout");
   });
 
-  test("applyShowcaseRefinement injects deterministic scene mutation", () => {
+  test("applyShowcaseRefinement supports bullet time, cyberpunk palette, heavy fog, bloom, and more rain", () => {
     const refined = applyShowcaseRefinement(
       SHOWCASE_SCENES[0].primaryHtml,
-      "Switch to crimson fog and wireframe"
+      "Bullet time with cyberpunk palette, heavy fog, bloom, and more rain"
     );
     expect(refined).toContain('data-grok-refine="true"');
-    expect(refined).toContain("wireframe = true");
-    expect(refined).toContain("0x140508");
+    expect(refined).toContain("g.timeScale = 0.25;");
+    expect(refined).toContain("0xff3b9a");
+    expect(refined).toContain("0.085");
+    expect(refined).toContain("toneMappingExposure = 1.62");
+  });
+
+  test("repairShowcaseHtml restores clean scene when user breaks main HTML", () => {
+    const broken = "<html><body><script>const x = ;;;;</script></body></html>";
+    const repaired = repairShowcaseHtml(broken, "neon-rain-alley", "primary");
+    expect(repaired).toBe(SHOWCASE_SCENES[0].primaryHtml);
   });
 });

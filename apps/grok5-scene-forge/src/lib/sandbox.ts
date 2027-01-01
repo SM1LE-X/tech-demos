@@ -20,7 +20,19 @@ export type SceneTelemetryMessage =
       message: string;
       line?: number;
       col?: number;
+    }
+  | {
+      source: "grok5-scene-forge";
+      paneId: string;
+      type: "capture";
+      dataUrl: string;
     };
+
+export type SceneControlCommand =
+  | { source: "grok5-scene-forge-cmd"; type: "setPaused"; paused: boolean }
+  | { source: "grok5-scene-forge-cmd"; type: "setTimeScale"; timeScale: number }
+  | { source: "grok5-scene-forge-cmd"; type: "resetCamera" }
+  | { source: "grok5-scene-forge-cmd"; type: "capturePng" };
 
 export const THREE_RUNTIME_MARKER = "<!-- THREE_RUNTIME -->";
 
@@ -49,15 +61,17 @@ export function extractHtmlFromModelOutput(raw: string): string {
 }
 
 /**
- * Builds the telemetry & error bridge injected into sandboxed iframes.
- * Uses opaque-origin postMessage ("*") because sandbox="allow-scripts"
- * omits allow-same-origin by design.
+ * Builds the bidirectional telemetry, error, and playback control bridge
+ * injected into sandboxed iframes (sandbox="allow-scripts", no allow-same-origin).
  */
 function buildBridgeScript(paneId: string): string {
   const safePaneId = JSON.stringify(paneId);
   return `<script data-grok-bridge="true">
 (function () {
   var PANE_ID = ${safePaneId};
+  var ctrl = { paused: false, timeScale: 1.0, captureNext: false };
+  window.__GROK_CTRL__ = ctrl;
+
   function send(payload) {
     try {
       payload.source = "grok5-scene-forge";
@@ -65,6 +79,52 @@ function buildBridgeScript(paneId: string): string {
       window.parent.postMessage(payload, "*");
     } catch (_) {}
   }
+
+  function captureCanvasNow() {
+    try {
+      var g = window.__GROK_SCENE__;
+      if (g && g.renderer && g.scene && g.camera) {
+        g.renderer.render(g.scene, g.camera);
+      }
+      var canvas = document.querySelector("canvas");
+      if (canvas && typeof canvas.toDataURL === "function") {
+        var dataUrl = canvas.toDataURL("image/png");
+        send({ type: "capture", dataUrl: dataUrl });
+      }
+    } catch (err) {
+      send({ type: "error", message: "PNG capture failed: " + (err && err.message ? err.message : String(err)) });
+    }
+  }
+
+  window.addEventListener("message", function (event) {
+    var d = event && event.data;
+    if (!d || d.source !== "grok5-scene-forge-cmd") return;
+    var g = window.__GROK_SCENE__;
+    if (d.type === "setPaused") {
+      ctrl.paused = Boolean(d.paused);
+      if (g) g.paused = ctrl.paused;
+    } else if (d.type === "setTimeScale") {
+      var nextScale = typeof d.timeScale === "number" && isFinite(d.timeScale) ? d.timeScale : 1.0;
+      ctrl.timeScale = nextScale;
+      if (g) g.timeScale = nextScale;
+    } else if (d.type === "resetCamera") {
+      if (g && typeof g.resetCamera === "function") {
+        g.resetCamera();
+      } else if (g && g.camera && g.initialCameraPos) {
+        g.camera.position.copy(g.initialCameraPos);
+        if (g.controls && g.initialTarget) {
+          g.controls.target.copy(g.initialTarget);
+          g.controls.update();
+        }
+      }
+    } else if (d.type === "capturePng") {
+      if (ctrl.paused) {
+        captureCanvasNow();
+      } else {
+        ctrl.captureNext = true;
+      }
+    }
+  });
 
   window.addEventListener("error", function (event) {
     send({
@@ -86,7 +146,7 @@ function buildBridgeScript(paneId: string): string {
       var msg = Array.prototype.slice.call(arguments).map(function (a) {
         return typeof a === "string" ? a : (a && a.message ? a.message : String(a));
       }).join(" ");
-      if (msg && msg.indexOf("THREE.WebGL") !== -1 || msg.indexOf("WebGL") !== -1 || msg.indexOf("Shader") !== -1) {
+      if (msg && (msg.indexOf("THREE.WebGL") !== -1 || msg.indexOf("WebGL") !== -1 || msg.indexOf("Shader") !== -1)) {
         send({ type: "error", message: msg.slice(0, 280) });
       }
     } catch (_) {}
@@ -101,6 +161,15 @@ function buildBridgeScript(paneId: string): string {
   if (origRaf) {
     window.requestAnimationFrame = function (cb) {
       return origRaf.call(window, function (ts) {
+        if (ctrl.paused) {
+          if (ctrl.captureNext) {
+            ctrl.captureNext = false;
+            captureCanvasNow();
+          }
+          // Re-schedule lightweight idle tick while frozen
+          window.requestAnimationFrame(cb);
+          return;
+        }
         frames++;
         if (!sentReady) {
           sentReady = true;
@@ -115,7 +184,12 @@ function buildBridgeScript(paneId: string): string {
           frames = 0;
           lastTime = now;
         }
-        return cb(ts);
+        var res = cb(ts);
+        if (ctrl.captureNext) {
+          ctrl.captureNext = false;
+          captureCanvasNow();
+        }
+        return res;
       });
     };
   }
@@ -135,7 +209,7 @@ function buildBridgeScript(paneId: string): string {
 /**
  * Prepares scene HTML for rendering inside <iframe sandbox="allow-scripts" srcdoc="...">.
  * Rewrites runtime markers or CDN Three.js links to the local /vendor/three.bundle.js
- * and injects the telemetry/error postMessage bridge.
+ * and injects the bidirectional telemetry & playback control bridge.
  */
 export function prepareIframeSrcDoc(
   rawHtml: string,
@@ -197,6 +271,9 @@ export function isSceneTelemetryMessage(
   return (
     msg.source === "grok5-scene-forge" &&
     typeof msg.paneId === "string" &&
-    (msg.type === "ready" || msg.type === "fps" || msg.type === "error")
+    (msg.type === "ready" ||
+      msg.type === "fps" ||
+      msg.type === "error" ||
+      msg.type === "capture")
   );
 }

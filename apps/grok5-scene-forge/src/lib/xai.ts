@@ -13,16 +13,17 @@ export const FALLBACK_MODEL_CHAIN = [
   "grok-2-latest",
 ] as const;
 
-export const SCENE_SYSTEM_PROMPT = `You are an elite real-time graphics engineer specializing in Three.js, WebGL, and custom GLSL shaders.
+export const SCENE_SYSTEM_PROMPT = `You are an elite real-time graphics engineer and creative coder specializing in Three.js, WebGL, and custom GLSL shaders.
 Return ONLY a single complete, self-contained HTML5 document (<!DOCTYPE html>...</html>) with zero markdown commentary outside the HTML.
 
 Hard requirements:
 1. Place <!-- THREE_RUNTIME --> inside <head>. Assume window.THREE (Three.js r188) and window.OrbitControls are loaded synchronously before your inline <script>.
-2. Do NOT import external scripts, fonts, images, or remote textures—generate any textures procedurally via <canvas> or custom GLSL shaders.
+2. Do NOT import external scripts, fonts, images, or remote textures—generate all textures procedurally via <canvas> or custom GLSL shaders.
 3. Fill 100vw x 100vh with overflow: hidden and background: #050608. Handle window resize cleanly.
-4. Use THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" }), clamp pixel ratio to Math.min(window.devicePixelRatio, 2), and run a smooth requestAnimationFrame loop.
-5. Aim for dramatic cinema-grade composition: volumetric/atmospheric feel, purposeful lighting contrast, rich geometry or custom ShaderMaterial, and interactive OrbitControls with gentle damping.
-6. Never use alert(), prompt(), confirm(), or network fetch().`;
+4. Configure THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" }), set renderer.toneMapping = THREE.ACESFilmicToneMapping and tuned toneMappingExposure (1.1-1.35), clamp pixel ratio to Math.min(window.devicePixelRatio, 2), and run a smooth requestAnimationFrame loop.
+5. Studio control contract: expose window.__GROK_SCENE__ = { scene, camera, controls, renderer, timeScale: 1.0, resetCamera: function() { ... } } and multiply your frame delta by (window.__GROK_SCENE__.timeScale || 1.0) * ((window.__GROK_CTRL__ && window.__GROK_CTRL__.timeScale) || 1.0) so studio bullet-time (0.25x / 1x / 2x), pause, camera reset, and PNG capture work seamlessly.
+6. Aim for art-directed cinema-grade composition: layered emissive glow sprites or volumetric cones, purposeful lighting contrast, rich silhouettes or custom ShaderMaterial, atmospheric depth, and damped OrbitControls.
+7. Never use alert(), prompt(), confirm(), or network fetch().`;
 
 export function isModelUnavailableError(status: number, bodyText: string): boolean {
   if (status === 404 || status === 403) return true;
@@ -143,11 +144,9 @@ export async function generateWithXaiFallback(options: {
       continue;
     }
 
-    // Non-model error (e.g. 401 bad key, 429 rate limit, 500 server error) — do not silently loop
     throw new Error(lastError);
   }
 
-  // Last resort: query /v1/models for any compatible Grok chat model
   const discovered = await discoverFirstAvailableModel(options.apiKey);
   if (discovered && !tried.has(discovered)) {
     const attempt = await callXaiChat(options.apiKey, discovered, options.messages);

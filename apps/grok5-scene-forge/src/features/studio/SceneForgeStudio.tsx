@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { SceneViewport } from "@/components/SceneViewport";
+import { SceneViewport, type TimeScale } from "@/components/SceneViewport";
 import { Button } from "@/components/ui/button";
 import { buildStandaloneExportHtml } from "@/lib/sandbox";
 import { SHOWCASE_SCENES, type ShowcaseScene } from "@/lib/showcase";
@@ -11,14 +11,14 @@ type ViewMode = "single" | "compare";
 type PromptAction = "refine" | "generate";
 type GenerationPhase =
   | { status: "idle" }
-  | { status: "generating"; target: "single" | "compare" }
+  | { status: "generating"; target: "single" | "compare" | "fix" }
   | { status: "error"; message: string };
 
 interface SceneRevision {
   id: string;
   version: number;
   prompt: string;
-  action: PromptAction | "edit" | "preset";
+  action: PromptAction | "edit" | "preset" | "fix";
   html: string;
   model: string;
   latencyMs: number | null;
@@ -51,8 +51,13 @@ export function SceneForgeStudio() {
   const [activeSceneId, setActiveSceneId] = useState<string>(initialScene.id);
   const [viewMode, setViewMode] = useState<ViewMode>("single");
   const [codeOpen, setCodeOpen] = useState<boolean>(false);
-  const [baselineModel, setBaselineModel] = useState<string>(COMPARE_MODELS[1].id); // grok-3
+  const [baselineModel, setBaselineModel] = useState<string>(COMPARE_MODELS[1].id);
   const [liveApiConfigured, setLiveApiConfigured] = useState<boolean | null>(null);
+
+  // Playback & camera controls plumbed to sandboxed iframes via postMessage
+  const [paused, setPaused] = useState<boolean>(false);
+  const [timeScale, setTimeScale] = useState<TimeScale>(1);
+  const [resetSignal, setResetSignal] = useState<number>(0);
 
   const [revisions, setRevisions] = useState<SceneRevision[]>(() => [
     makeInitialRevision(initialScene),
@@ -81,6 +86,7 @@ export function SceneForgeStudio() {
 
   const promptInputRef = useRef<HTMLInputElement>(null);
   const codeEditorRef = useRef<HTMLTextAreaElement>(null);
+  const lineGutterRef = useRef<HTMLDivElement>(null);
   const threeBundleCacheRef = useRef<string | null>(null);
 
   const activeRevision = revisions[activeRevisionIndex] ?? revisions[0];
@@ -156,6 +162,7 @@ export function SceneForgeStudio() {
       setCodeDraft(scene.primaryHtml);
       setCodeDirty(false);
       setRuntimeError(null);
+      setPaused(false);
       setGeneration({ status: "idle" });
       setComparePrimary({
         html: scene.primaryHtml,
@@ -204,6 +211,11 @@ export function SceneForgeStudio() {
     setRuntimeError(null);
   }, [codeDraft, revisions.length, activeRevision.model, activeRevision.fallbackReason]);
 
+  const resetCodeDraft = useCallback(() => {
+    setCodeDraft(activeRevision.html);
+    setCodeDirty(false);
+  }, [activeRevision.html]);
+
   const handleExportHtml = useCallback(async () => {
     const htmlSource = codeDirty ? codeDraft : activeRevision.html;
     let bundle = threeBundleCacheRef.current;
@@ -229,6 +241,54 @@ export function SceneForgeStudio() {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [codeDirty, codeDraft, activeRevision.html, activeRevision.version, activeSceneId]);
+
+  const handleFixRuntimeError = useCallback(
+    async (errorMessage: string) => {
+      if (generation.status === "generating") return;
+      setGeneration({ status: "generating", target: "fix" });
+      try {
+        const res = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: `Fix runtime error: ${errorMessage}`,
+            errorMessage,
+            model: PRIMARY_MODEL,
+            mode: "fix",
+            currentHtml: codeDirty ? codeDraft : activeRevision.html,
+            sceneId: activeSceneId,
+            variant: "primary",
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Could not repair scene.");
+        }
+        const nextRev: SceneRevision = {
+          id: `fix-${Date.now()}`,
+          version: revisions.length + 1,
+          prompt: `Fixed: ${errorMessage.slice(0, 60)}`,
+          action: "fix",
+          html: data.html,
+          model: data.actualModel,
+          latencyMs: data.latencyMs,
+          fallbackReason: data.source === "xai" ? data.fallbackReason : null,
+        };
+        setRevisions((prev) => [...prev, nextRev]);
+        setActiveRevisionIndex(revisions.length);
+        setCodeDraft(data.html);
+        setCodeDirty(false);
+        setRuntimeError(null);
+        setGeneration({ status: "idle" });
+      } catch (err) {
+        setGeneration({
+          status: "error",
+          message: err instanceof Error ? err.message : "Could not repair scene.",
+        });
+      }
+    },
+    [generation.status, codeDirty, codeDraft, activeRevision.html, activeSceneId, revisions.length]
+  );
 
   const runPrompt = useCallback(
     async (explicitPrompt?: string, explicitAction?: PromptAction) => {
@@ -297,7 +357,6 @@ export function SceneForgeStudio() {
           return;
         }
 
-        // Single mode generation / refinement
         const res = await fetch("/api/generate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -380,7 +439,7 @@ export function SceneForgeStudio() {
     [revisions.length]
   );
 
-  // Keyboard shortcuts: Cmd+Enter, C, E, 1-4 (zero animation on keyboard toggles)
+  // Keyboard shortcuts: Cmd+Enter, C, E, Space, R, 1-4 (zero animation on keyboard actions)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
@@ -402,7 +461,13 @@ export function SceneForgeStudio() {
 
       if (isInput || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === "c" || e.key === "C") {
+      if (e.key === " ") {
+        e.preventDefault();
+        setPaused((p) => !p);
+      } else if (e.key === "r" || e.key === "R") {
+        e.preventDefault();
+        setResetSignal((n) => n + 1);
+      } else if (e.key === "c" || e.key === "C") {
         e.preventDefault();
         setViewMode((m) => (m === "single" ? "compare" : "single"));
       } else if (e.key === "e" || e.key === "E") {
@@ -420,13 +485,13 @@ export function SceneForgeStudio() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [applyCodeDraft, runPrompt, selectShowcaseScene]);
 
-  const codeLineCount = codeDraft.split("\n").length;
+  const codeLines = codeDraft.split("\n");
+  const codeLineCount = codeLines.length;
 
   return (
     <div className="flex h-screen w-screen flex-col bg-[#090A0C] text-[#F3F4F6]">
       {/* Top Studio Instrument Bar (44px) */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#111317] px-3">
-        {/* Left: Brand + Mode Status */}
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="flex items-center gap-2">
             <svg
@@ -569,6 +634,15 @@ export function SceneForgeStudio() {
                 revisionLabel={`v${activeRevision.version}`}
                 latencyMs={activeRevision.latencyMs}
                 fallbackNotice={activeRevision.fallbackReason}
+                captureFileName={`${activeSceneId}-v${activeRevision.version}.png`}
+                paused={paused}
+                timeScale={timeScale}
+                resetSignal={resetSignal}
+                fixingError={generation.status === "generating" && generation.target === "fix"}
+                onTogglePause={() => setPaused((p) => !p)}
+                onChangeTimeScale={setTimeScale}
+                onResetCamera={() => setResetSignal((n) => n + 1)}
+                onFixError={handleFixRuntimeError}
                 onRuntimeError={setRuntimeError}
               />
             </div>
@@ -589,6 +663,15 @@ export function SceneForgeStudio() {
                     ) : null}
                   </div>
                   <div className="flex items-center gap-1.5">
+                    {codeDirty ? (
+                      <button
+                        type="button"
+                        onClick={resetCodeDraft}
+                        className="rounded-[6px] border border-white/[0.08] px-2 py-1 text-[12px] text-[#9CA3AF] hover:border-white/[0.16] hover:text-[#F3F4F6]"
+                      >
+                        Reset
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={applyCodeDraft}
@@ -605,29 +688,55 @@ export function SceneForgeStudio() {
                 </div>
 
                 {runtimeError ? (
-                  <div className="border-b border-[#F87171]/25 bg-[#F87171]/10 px-3 py-1.5 font-mono text-[12px] text-[#F87171]">
-                    {runtimeError}
+                  <div className="flex items-center justify-between gap-2 border-b border-[#F87171]/25 bg-[#F87171]/10 px-3 py-1.5">
+                    <span className="truncate font-mono text-[12px] text-[#F87171]">
+                      {runtimeError}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={generation.status === "generating"}
+                      onClick={() => handleFixRuntimeError(runtimeError)}
+                      className="shrink-0 rounded-[6px] bg-[#F59E0B] px-2 py-0.5 text-[12px] font-semibold text-[#090A0C] hover:bg-[#FBBF24] disabled:opacity-50"
+                    >
+                      Fix with Grok
+                    </button>
                   </div>
                 ) : null}
 
-                <textarea
-                  ref={codeEditorRef}
-                  value={codeDraft}
-                  onChange={(e) => {
-                    setCodeDraft(e.target.value);
-                    setCodeDirty(e.target.value !== activeRevision.html);
-                  }}
-                  spellCheck={false}
-                  aria-label="Scene HTML source code"
-                  className="flex-1 w-full resize-none bg-[#0D0F13] p-3 font-mono text-[13px] leading-[1.55] text-[#D1D5DB] focus:outline-none"
-                />
+                {/* Code Editor with Synchronized Line Numbers */}
+                <div className="relative flex flex-1 min-h-0 bg-[#0D0F13]">
+                  <div
+                    ref={lineGutterRef}
+                    aria-hidden="true"
+                    className="w-11 shrink-0 select-none overflow-hidden border-r border-white/[0.06] bg-[#0B0D11] py-3 pr-2.5 text-right font-mono text-[12px] leading-[1.6] text-[#4B5563] tabular-nums"
+                  >
+                    {codeLines.map((_, idx) => (
+                      <div key={idx}>{idx + 1}</div>
+                    ))}
+                  </div>
+                  <textarea
+                    ref={codeEditorRef}
+                    value={codeDraft}
+                    onScroll={(e) => {
+                      if (lineGutterRef.current) {
+                        lineGutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                      }
+                    }}
+                    onChange={(e) => {
+                      setCodeDraft(e.target.value);
+                      setCodeDirty(e.target.value !== activeRevision.html);
+                    }}
+                    spellCheck={false}
+                    aria-label="Scene HTML source code"
+                    className="flex-1 w-full resize-none bg-transparent py-3 px-3 font-mono text-[13px] leading-[1.6] text-[#D1D5DB] focus:outline-none whitespace-pre overflow-auto"
+                  />
+                </div>
               </aside>
             ) : null}
           </div>
         ) : (
           /* Side-by-Side Compare View */
           <div className="grid h-full w-full grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-white/[0.08]">
-            {/* Left Pane: Grok 5 Target */}
             <section className="relative flex flex-col min-h-0">
               <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#111317] px-3 text-[13px]">
                 <div className="flex items-center gap-2">
@@ -650,12 +759,18 @@ export function SceneForgeStudio() {
                   modelLabel={comparePrimary.actualModel}
                   latencyMs={comparePrimary.latencyMs}
                   fallbackNotice={comparePrimary.fallbackReason}
+                  captureFileName={`${activeSceneId}-grok5.png`}
+                  paused={paused}
+                  timeScale={timeScale}
+                  resetSignal={resetSignal}
+                  onTogglePause={() => setPaused((p) => !p)}
+                  onChangeTimeScale={setTimeScale}
+                  onResetCamera={() => setResetSignal((n) => n + 1)}
                   onPromote={() => promoteToStudio(comparePrimary)}
                 />
               </div>
             </section>
 
-            {/* Right Pane: Baseline Model */}
             <section className="relative flex flex-col min-h-0">
               <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#111317] px-3 text-[13px]">
                 <div className="flex items-center gap-2">
@@ -695,6 +810,11 @@ export function SceneForgeStudio() {
                   modelLabel={compareBaseline.actualModel}
                   latencyMs={compareBaseline.latencyMs}
                   fallbackNotice={compareBaseline.fallbackReason}
+                  captureFileName={`${activeSceneId}-${compareBaseline.actualModel}.png`}
+                  paused={paused}
+                  timeScale={timeScale}
+                  resetSignal={resetSignal}
+                  showControls={false}
                   onPromote={() => promoteToStudio(compareBaseline)}
                 />
               </div>
@@ -705,7 +825,6 @@ export function SceneForgeStudio() {
 
       {/* Bottom Command & Revision Dock */}
       <footer className="shrink-0 border-t border-white/[0.08] bg-[#111317] px-3 py-2">
-        {/* Revision History + Quick Refinement Row */}
         <div className="mb-2 flex items-center justify-between gap-3 overflow-x-auto">
           <div className="flex items-center gap-1.5 shrink-0">
             <span className="text-[12px] text-[#6B7280] mr-1">History</span>
@@ -747,7 +866,6 @@ export function SceneForgeStudio() {
           </div>
         </div>
 
-        {/* Prompt Input Bar */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -791,7 +909,7 @@ export function SceneForgeStudio() {
             onChange={(e) => setPromptText(e.target.value)}
             placeholder={
               promptAction === "refine"
-                ? `Refine ${activeScene.title} (e.g. "crimson fog, slower rain, wireframe")…`
+                ? `Refine ${activeScene.title} (e.g. "bullet time, cyberpunk palette, heavy fog, bloom")…`
                 : "Describe a Three.js scene or GLSL shader to generate…"
             }
             aria-label="Scene prompt"
